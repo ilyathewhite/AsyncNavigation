@@ -1,5 +1,17 @@
 import Foundation
 
+// Isolated deinits can crash in synchronous UI callbacks with task-local values on older runtimes.
+// https://github.com/swiftlang/swift/issues/88036
+// Finish immediately on the main thread and transfer only the cleanup work if released elsewhere.
+func performMainActorCleanup(_ cleanup: @escaping @MainActor @Sendable () -> Void) {
+    if Thread.isMainThread {
+        MainActor.assumeIsolated { cleanup() }
+    }
+    else {
+        Task { @MainActor in cleanup() }
+    }
+}
+
 /// A sequence whose iterator and elements remain on the main actor.
 /// Each iterator represents an independent subscription.
 @MainActor
@@ -57,18 +69,14 @@ public final class MainActorValueSource<Element> {
     @MainActor
     private final class Subscription {
         var iterator: AsyncStream<Value>.Iterator
-        let cancel: () -> Void
+        let cancel: @MainActor @Sendable () -> Void
 
-        init(_ stream: AsyncStream<Value>, cancel: @escaping () -> Void) {
+        init(_ stream: AsyncStream<Value>, cancel: @escaping @MainActor @Sendable () -> Void) {
             iterator = stream.makeAsyncIterator()
             self.cancel = cancel
         }
 
-#if compiler(<6.4)
-        // The enclosing generic type also triggers https://github.com/swiftlang/swift/issues/87462.
-        @_optimize(none)
-#endif
-        isolated deinit { cancel() }
+        deinit { performMainActorCleanup(cancel) }
 
         func next() async -> Element? {
             // Copying the iterator avoids overlapping access when cancellation removes the subscription.
@@ -79,43 +87,47 @@ public final class MainActorValueSource<Element> {
         }
     }
 
-    private var continuations: [UUID: AsyncStream<Value>.Continuation] = [:]
-    private var latest: [Element]
-    private let replayLatest: Bool
+    // This storage can outlive the source until the main actor releases its non-Sendable payload.
+    @MainActor
+    private final class Storage {
+        var continuations: [UUID: AsyncStream<Value>.Continuation] = [:]
+        var latest: Value?
+
+        func finish() {
+            latest = nil
+            let active = continuations.values
+            continuations.removeAll()
+            for continuation in active { continuation.finish() }
+        }
+    }
+
+    private let storage = Storage()
     public private(set) var isFinished = false
 
-    public init() {
-        latest = []
-        replayLatest = false
-    }
+    public init() {}
 
-    public init(initialValue: Element) {
-        latest = [initialValue]
-        replayLatest = true
-    }
+    public init(initialValue: Element) { storage.latest = Value(initialValue) }
 
-#if compiler(<6.4)
-    // Avoid the generic isolated-deinit optimizer crash: https://github.com/swiftlang/swift/issues/87462
-    @_optimize(none)
-#endif
-    isolated deinit { finish() }
+    deinit {
+        if !isFinished { performMainActorCleanup { [storage] in storage.finish() } }
+    }
 
     public var values: MainActorSequence<Element> {
         MainActorSequence { [weak self] in
             let (stream, continuation) = AsyncStream<Value>.makeStream(bufferingPolicy: .unbounded)
             let id = UUID()
             if let self, !self.isFinished {
-                self.continuations[id] = continuation
-                for element in self.latest { continuation.yield(Value(element)) }
+                self.storage.continuations[id] = continuation
+                if let latest = self.storage.latest { continuation.yield(latest) }
             }
             else {
                 continuation.finish()
             }
             continuation.onTermination = { [weak self] _ in
-                Task { @MainActor in self?.continuations.removeValue(forKey: id) }
+                Task { @MainActor in self?.storage.continuations.removeValue(forKey: id) }
             }
             let subscription = Subscription(stream) { [weak self] in
-                self?.continuations.removeValue(forKey: id)?.finish()
+                self?.storage.continuations.removeValue(forKey: id)?.finish()
             }
             return { await subscription.next() }
         }
@@ -123,17 +135,14 @@ public final class MainActorValueSource<Element> {
 
     public func send(_ element: Element) {
         guard !isFinished else { return }
-        if replayLatest { latest = [element] }
         let value = Value(element)
-        for continuation in continuations.values { continuation.yield(value) }
+        if storage.latest != nil { storage.latest = value }
+        for continuation in storage.continuations.values { continuation.yield(value) }
     }
 
     public func finish() {
         guard !isFinished else { return }
         isFinished = true
-        latest.removeAll()
-        let active = continuations.values
-        continuations.removeAll()
-        for continuation in active { continuation.finish() }
+        storage.finish()
     }
 }

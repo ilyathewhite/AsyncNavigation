@@ -17,6 +17,7 @@ public final class PublishedValues<Element: Sendable>: @MainActor AsyncSequence 
     }
 
     private let continuation: AsyncThrowingStream<Event, any Error>.Continuation
+    private let finishStreams: @MainActor @Sendable () -> Void
     private let makeNext: @MainActor () -> (@MainActor () async throws -> Event?)
     private var nextIndex: UInt64 = 0
     private var requests: Set<UUID> = []
@@ -29,6 +30,12 @@ public final class PublishedValues<Element: Sendable>: @MainActor AsyncSequence 
     public init() {
         let (stream, continuation) = AsyncThrowingStream<Event, any Error>.makeStream(bufferingPolicy: .unbounded)
         self.continuation = continuation
+        finishStreams = { [requestChanges, cancellationChanges] in
+            continuation.finish(throwing: NavigationCancellation.cancel)
+            requestChanges.finish()
+            cancellationChanges.send(())
+            cancellationChanges.finish()
+        }
         let shared = stream.share(bufferingPolicy: .unbounded)
         makeNext = {
             var iterator = shared.makeAsyncIterator()
@@ -36,21 +43,15 @@ public final class PublishedValues<Element: Sendable>: @MainActor AsyncSequence 
         }
     }
 
-#if compiler(<6.4)
-    // Avoid the generic isolated-deinit optimizer crash: https://github.com/swiftlang/swift/issues/87462
-    @_optimize(none)
-#endif
-    isolated deinit { finish() }
+    deinit {
+        if !isFinished { performMainActorCleanup(finishStreams) }
+    }
 
     @MainActor
     fileprivate final class Lifetime {
-        let end: () -> Void
-        init(_ end: @escaping () -> Void) { self.end = end }
-#if compiler(<6.4)
-        // The enclosing generic type also triggers https://github.com/swiftlang/swift/issues/87462.
-        @_optimize(none)
-#endif
-        isolated deinit { end() }
+        let end: @MainActor @Sendable () -> Void
+        init(_ end: @escaping @MainActor @Sendable () -> Void) { self.end = end }
+        deinit { performMainActorCleanup(end) }
     }
 
     @MainActor
@@ -132,9 +133,6 @@ public final class PublishedValues<Element: Sendable>: @MainActor AsyncSequence 
         guard !isFinished else { return }
         isFinished = true
         requests.removeAll()
-        continuation.finish(throwing: NavigationCancellation.cancel)
-        requestChanges.finish()
-        cancellationChanges.send(())
-        cancellationChanges.finish()
+        finishStreams()
     }
 }

@@ -1,3 +1,5 @@
+import Foundation
+import Synchronization
 import Testing
 @testable import AsyncNavigation
 
@@ -7,6 +9,45 @@ extension AsyncNavigationTestSuites {
 }
 
 extension AsyncNavigationTestSuites.AsyncValueTests {
+    @TaskLocal private static var inCallback = false
+
+    @Test
+    func synchronousViewModelReleaseDeliversCancellation() async {
+        // UI callbacks can run on the main queue with task-local values but no enclosing Swift task.
+        var cancellation = await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                Self.$inCallback.withValue(true) {
+                    let model = BaseViewModel<Int>()
+                    continuation.resume(returning: model.publishedValue.cancellation.makeAsyncIterator())
+                }
+            }
+        }
+        #expect(await cancellation.next() != nil)
+        #expect(await cancellation.next() == nil)
+    }
+
+    @Test
+    func backgroundReleaseClearsReplayOnMainActorAndEndsIteration() async {
+        final class Payload {
+            let released: AsyncStream<Bool>.Continuation
+            init(_ released: AsyncStream<Bool>.Continuation) { self.released = released }
+            deinit { released.yield(Thread.isMainThread) }
+        }
+
+        let (releases, released) = AsyncStream<Bool>.makeStream()
+        var source: MainActorValueSource<Payload>? = .init(initialValue: Payload(released))
+        var values = source!.values.makeAsyncIterator()
+        #expect(await values.next() != nil)
+        // Drop the only remaining reference away from the main actor.
+        let owner = Mutex(source)
+        source = nil
+        await Task.detached { owner.withLock { $0 = nil } }.value
+
+        var results = releases.makeAsyncIterator()
+        #expect(await results.next() == true)
+        #expect(await values.next() == nil)
+    }
+
     @Test
     func publishedBurstReachesEverySubscriberIncludingNilAndDuplicates() async throws {
         let source = PublishedValues<Int?>()
